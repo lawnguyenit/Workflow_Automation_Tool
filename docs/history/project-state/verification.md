@@ -1,3 +1,7 @@
+## n8n invoice intake — live run 2026-12-04
+
+The n8n invoice intake (current product, not the Python releases below) ran once end to end against live Gmail and Gemini on the owner's local n8n 2.49.8 with synthetic invoice emails sent to the owner's secondary mailbox: `STORED`, `DUPLICATE_SKIPPED` on re-read without an extra AI call, corrupt PDF to review, notifications received. The default model moved from `gemini-2.5-flash` (retired for new API users, 404) to `gemini-3.5-flash`. Not run live: error handler, `CONFLICT`, daily cap. Evidence and new limits L6/L7: [architecture.md](../../architecture.md#live-run-2026-12-04).
+
 ## Current release 0.14.0 — Cost-aware module readiness and GHL event ledgers
 
 Release 0.14.0 records the user's rule that portfolio work must not incur paid provider usage; job-specific accounts and paid credentials are supplied by the client when needed. It adds durable confirmed-success caches and unknown-outcome holds for the GHL contact and opportunity adapters. This is module-level evidence; the supplied end-to-end brief remains incomplete.

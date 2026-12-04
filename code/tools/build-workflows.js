@@ -277,7 +277,7 @@ const { textIssue } = __require('./extraction');
 return $input.all().map((item) => ({ json: { text: item.json.text, text_issue: textIssue(item.json.text) } }));`)),
     ifNode(k, 'Text usable?', [660, -100], '={{ $json.text_issue === null }}', IS_TRUE),
     setNode(k, 'Extraction settings', [880, -200], [
-      ['gemini_model', 'string', 'gemini-2.5-flash'],
+      ['gemini_model', 'string', 'gemini-3.5-flash'],
       ['daily_ai_call_limit', 'number', 50],
     ], true),
     postgresQuery(k, 'Reserve one AI call for today', [1100, -200], [

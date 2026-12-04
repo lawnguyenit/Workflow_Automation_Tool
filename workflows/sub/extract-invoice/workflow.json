@@ -94,7 +94,7 @@
               "id": "950127af-9a7c-4ec6-8e8a-5e01fe7217b3",
               "name": "gemini_model",
               "type": "string",
-              "value": "gemini-2.5-flash"
+              "value": "gemini-3.5-flash"
             },
             {
               "id": "7c46ecb5-862f-457f-8a70-f5ad853b6adf",
