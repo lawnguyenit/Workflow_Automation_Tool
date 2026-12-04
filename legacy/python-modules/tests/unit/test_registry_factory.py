@@ -67,7 +67,7 @@ def test_gmail_send_instance_reuses_configured_postgres_outbox():
     assert isinstance(module, GmailSend)
     assert module.store is registry.instance_modules["portfolio.notify"].store
     assert instance.config["storage_instance_id"] == "portfolio.postgres_store"
-    assert "lawnguyenit@gmail.com" not in str(instance.model_dump())
+    assert "owner@example.invalid" not in str(instance.model_dump())
 
 
 def test_google_form_mapper_uses_local_sheet_identity_and_keeps_ids_out_of_catalog(monkeypatch):
