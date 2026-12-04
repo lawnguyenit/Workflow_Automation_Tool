@@ -9,49 +9,53 @@ flowchart LR
   n0{"Already stored?"}
   n1["Attach duplicate result to PDF"]
   n2[["Call: Check duplicate invoice"]]:::isCall
-  n3[["Call: Extract invoice fields"]]:::isCall
-  n4[["Call: Send invoice notification"]]:::isCall
-  n5[["Call: Store invoice"]]:::isCall
-  n6[["Call: Validate invoice"]]:::isCall
-  n7["Final status: duplicate skipped"]
-  n8["Final status: notified"]
-  n9["Hash PDF bytes (SHA-256)"]
-  n10{"Invoice valid?"}
-  n11["Prepare notification: review needed"]
-  n12["Prepare notification: stored or conflict"]
-  n13{"Route by store outcome"}
-  n14["Split one item per PDF attachment"]
-  n15(["Watch inbox for emails with PDF"]):::isTrigger
-  n0 -->|true| n7
-  n0 -->|false| n3
+  n3[["Call: Export invoice to sheet"]]:::isCall
+  n4[["Call: Extract invoice fields"]]:::isCall
+  n5[["Call: Send invoice notification"]]:::isCall
+  n6[["Call: Store invoice"]]:::isCall
+  n7[["Call: Validate invoice"]]:::isCall
+  n8["Final status: duplicate skipped"]
+  n9["Final status: notified"]
+  n10["Hash PDF bytes (SHA-256)"]
+  n11{"Invoice valid?"}
+  n12["Prepare notification: review needed"]
+  n13["Prepare notification: stored or conflict"]
+  n14{"Route by store outcome"}
+  n15["Split one item per PDF attachment"]
+  n16(["Watch inbox for emails with PDF"]):::isTrigger
+  n0 -->|true| n8
+  n0 -->|false| n4
   n1 --> n0
   n2 --> n1
-  n3 --> n6
-  n4 --> n8
-  n5 --> n13
-  n6 --> n10
-  n9 --> n2
-  n10 -->|true| n5
-  n10 -->|false| n11
-  n11 --> n4
-  n12 --> n4
-  n13 -->|#1| n12
-  n13 -->|#2| n12
-  n13 -->|#3| n7
-  n14 --> n9
-  n15 --> n14
+  n3 --> n13
+  n4 --> n7
+  n5 --> n9
+  n6 --> n14
+  n7 --> n11
+  n10 --> n2
+  n11 -->|true| n6
+  n11 -->|false| n12
+  n12 --> n5
+  n13 --> n5
+  n14 -->|#1| n3
+  n14 -->|#2| n13
+  n14 -->|#3| n8
+  n15 --> n10
+  n16 --> n15
   n2 -.->|calls| w0
   n3 -.->|calls| w1
   n4 -.->|calls| w2
   n5 -.->|calls| w3
   n6 -.->|calls| w4
-  err0(["on error"]):::isExt -.-> w5
+  n7 -.->|calls| w5
+  err0(["on error"]):::isExt -.-> w6
   w0[["sub: check duplicate"]]:::isExt
-  w1[["sub: extract invoice"]]:::isExt
-  w2[["sub: notify"]]:::isExt
-  w3[["sub: store invoice"]]:::isExt
-  w4[["sub: validate invoice"]]:::isExt
-  w5[["error handler"]]:::isExt
+  w1[["sub: export to sheet"]]:::isExt
+  w2[["sub: extract invoice"]]:::isExt
+  w3[["sub: notify"]]:::isExt
+  w4[["sub: store invoice"]]:::isExt
+  w5[["sub: validate invoice"]]:::isExt
+  w6[["error handler"]]:::isExt
   classDef isTrigger stroke-width:3px
   classDef isCall stroke-dasharray: 4 3
   classDef isExt stroke-dasharray: 2 2,fill:#f4f4f4,color:#333
@@ -76,12 +80,14 @@ Data produced by the terminal node(s): `Final status: duplicate skipped`, `Final
 ## Error handling
 
 - Error workflow: [error handler](../error-handler/README.md)
+- Nodes with custom error handling: `Call: Export invoice to sheet` (continueRegularOutput)
 
 ## Related workflows
 
 Calls:
 
 - `Call: Check duplicate invoice` -> [sub: check duplicate](../sub/check-duplicate/README.md)
+- `Call: Export invoice to sheet` -> [sub: export to sheet](../sub/export-to-sheet/README.md)
 - `Call: Extract invoice fields` -> [sub: extract invoice](../sub/extract-invoice/README.md)
 - `Call: Send invoice notification` -> [sub: notify](../sub/notify/README.md)
 - `Call: Store invoice` -> [sub: store invoice](../sub/store-invoice/README.md)
@@ -94,6 +100,7 @@ Calls:
 | Already stored? | if |  |
 | Attach duplicate result to PDF | code |  |
 | Call: Check duplicate invoice | executeWorkflow |  |
+| Call: Export invoice to sheet | executeWorkflow |  |
 | Call: Extract invoice fields | executeWorkflow |  |
 | Call: Send invoice notification | executeWorkflow |  |
 | Call: Store invoice | executeWorkflow |  |

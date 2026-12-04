@@ -1,3 +1,7 @@
+## n8n invoice intake — Sheet export and same-PDF dedupe, live 2026-12-04
+
+Added `sub: export to sheet` (optional Google Sheets row per stored invoice) and a PDF-hash duplicate check (schema v2). Live on the owner's local n8n: row appended to the Sheet, the same PDF in a new email skipped before any AI call, a Sheets failure logged and alerted with the notification still sent. Code tests 49/49. Evidence and limits L6 to L8: [architecture.md](../../architecture.md#live-run-2-sheet-export-same-pdf-dedupe-error-path-2026-12-04).
+
 ## n8n invoice intake — live run 2026-12-04
 
 The n8n invoice intake (current product, not the Python releases below) ran once end to end against live Gmail and Gemini on the owner's local n8n 2.49.8 with synthetic invoice emails sent to the owner's secondary mailbox: `STORED`, `DUPLICATE_SKIPPED` on re-read without an extra AI call, corrupt PDF to review, notifications received. The default model moved from `gemini-2.5-flash` (retired for new API users, 404) to `gemini-3.5-flash`. Not run live: error handler, `CONFLICT`, daily cap. Evidence and new limits L6/L7: [architecture.md](../../architecture.md#live-run-2026-12-04).

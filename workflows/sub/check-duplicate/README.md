@@ -7,7 +7,7 @@
 ```mermaid
 flowchart LR
   n0["Compute duplicate key"]
-  n1["Find invoice with this key"]
+  n1["Find invoice with this key or PDF"]
   n2["Return duplicate check result"]
   n3(["When called by another workflow"]):::isTrigger
   n0 --> n1
@@ -22,7 +22,7 @@ flowchart LR
 
 ## Purpose
 
-Sub-workflow: compute the invoice idempotency key and look it up in Postgres. Read-only.
+Sub-workflow: compute the invoice idempotency key and look the key or the PDF hash up in Postgres. Read-only.
 
 ## Trigger
 
@@ -54,7 +54,7 @@ Called by:
 | Node | Type | Credential |
 | --- | --- | --- |
 | Compute duplicate key | code |  |
-| Find invoice with this key | postgres | Postgres (local) |
+| Find invoice with this key or PDF | postgres | Postgres (local) |
 | Return duplicate check result | code |  |
 | When called by another workflow | executeWorkflowTrigger |  |
 

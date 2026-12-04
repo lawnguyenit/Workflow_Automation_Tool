@@ -35,6 +35,7 @@ Sub-workflow: idempotent invoice insert. Changed payload for an existing key is 
 | idempotency_key | string |
 | message_id | string |
 | attachment_id | string |
+| attachment_sha256 | string |
 | filename | string |
 | invoice | object |
 

@@ -22,6 +22,7 @@ back it up, without it stored credentials cannot be read). Never commit `.env`.
 | `Postgres (local)` | Postgres | host `postgres`, port `5432`, database `workflow_automation`, user `workflow`, password = `POSTGRES_PASSWORD`, SSL off |
 | `Gemini API` | Google Gemini(PaLM) API | your API key; host `https://generativelanguage.googleapis.com` |
 | `Gmail (secondary account)` | Gmail OAuth2 API | OAuth client from a Google Cloud project you own; use a secondary mailbox, not a primary one |
+| `Google Sheets (secondary account)` | Google Sheets OAuth2 API | Optional (Sheet export). Same OAuth client; redirect URI `http://localhost:5678/rest/oauth2-credential/callback` |
 
 Importing before the credentials exist works, but the nodes stay unattached; create the credentials and
 run the import again.
@@ -32,11 +33,30 @@ run the import again.
 node scripts/n8n-import.js --docker "$(docker compose ps -q n8n)"
 ```
 
-The script ends with `expected 7, found on target 7` when all workflows landed. In the n8n editor
-publish, in this order: the five `sub:` workflows and `error handler`, then `invoice intake`.
+The script ends with `expected 8, found on target 8` when all workflows landed. In the n8n editor
+publish, in this order: the six `sub:` workflows and `error handler`, then `invoice intake`.
 n8n 2.x cannot call an unpublished sub-workflow, and publishing needs the credentials to exist.
 Before publishing, replace the `example.invalid` recipients in the **Notification settings** node
 (`sub: notify`) and the **Alert settings** node (`error handler`).
+
+## Sheet export (optional)
+
+Create a spreadsheet with a tab (default name `Invoices`) whose first row holds the column
+names `exported_at, invoice_id, invoice_number, sender, amount, currency, filename,
+n8n_execution_id`. Put its id (the part of the URL between `/d/` and `/edit`) and the tab name
+in the **Sheet settings** node of `sub: export to sheet`, then publish it again. Until then the
+export is skipped with `SHEET_NOT_CONFIGURED`.
+
+## Schema changes
+
+Init scripts run only on an empty volume. To upgrade an existing one to schema v2 (PDF hash for
+the same-PDF duplicate check), run once (safe to repeat):
+
+```bash
+docker compose exec -T postgres psql -U workflow -d workflow_automation -v ON_ERROR_STOP=1 < infra/postgres/20-invoice-pdf-hash.sql
+```
+
+Apply it before importing the new workflows: `sub: store invoice` writes the new column.
 
 ## Things to know before real mail
 

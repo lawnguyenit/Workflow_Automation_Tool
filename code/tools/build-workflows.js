@@ -27,6 +27,7 @@ const WF = {
   validate: { id: 'wfValidateInvoi0', name: 'sub: validate invoice', dir: 'sub/validate-invoice' },
   store: { id: 'wfStoreInvoice00', name: 'sub: store invoice', dir: 'sub/store-invoice' },
   notify: { id: 'wfNotifyInvoice0', name: 'sub: notify', dir: 'sub/notify' },
+  sheetExport: { id: 'wfExportToSheet0', name: 'sub: export to sheet', dir: 'sub/export-to-sheet' },
   errors: { id: 'wfErrorHandler00', name: 'error handler', dir: 'error-handler' },
 };
 
@@ -35,11 +36,12 @@ const CRED = {
   gmail: { gmailOAuth2: { id: 'REPLACE_GMAIL_CREDENTIAL_ID', name: 'Gmail (secondary account)' } },
   gemini: { googlePalmApi: { id: 'REPLACE_GEMINI_CREDENTIAL_ID', name: 'Gemini API' } },
   postgres: { postgres: { id: 'REPLACE_POSTGRES_CREDENTIAL_ID', name: 'Postgres (local)' } },
+  sheets: { googleSheetsOAuth2Api: { id: 'REPLACE_SHEETS_CREDENTIAL_ID', name: 'Google Sheets (secondary account)' } },
 };
 
 const V = {
   code: 2, set: 3.4, if: 2.2, switch: 3.2, postgres: 2.6, http: 4.2, gmail: 2.1, gmailTrigger: 1.3,
-  execWf: 1.3, execWfTrigger: 1.1, extract: 1.1, crypto: 2, errorTrigger: 1, sticky: 1,
+  execWf: 1.3, execWfTrigger: 1.1, extract: 1.1, crypto: 2, errorTrigger: 1, sticky: 1, googleSheets: 4.7,
 };
 
 // ---------------------------------------------------------------------------
@@ -215,30 +217,36 @@ function buildCheckDuplicate() {
     sticky(k, 'Note: what this does', [
       '## sub: check duplicate',
       'Input: `message_id`, `attachment_sha256`.',
-      'Output: `{ idempotency_key, is_duplicate, existing_invoice_id }`.',
+      'Output: `{ idempotency_key, is_duplicate, existing_invoice_id, duplicate_reason }`.',
       '',
       'Key = sha256(message id + "\\n" + attachment sha256), see `code/src/duplicate-key.js`.',
-      'Read-only: this workflow never writes. The unique index on `invoices.idempotency_key` is the real guard (see sub: store invoice).',
-    ].join('\n'), [-60, -260], 520, 240),
+      'Duplicate = a stored row with this key (`SAME_EMAIL_AND_PDF`) or with the same PDF bytes from another email (`SAME_PDF_OTHER_EMAIL`, column `invoices.attachment_sha256`).',
+      'Read-only: this workflow never writes. The unique index on `invoices.idempotency_key` is the real guard (see sub: store invoice); the PDF-hash check has no unique index, so two emails with the same PDF processed at the same moment can both be stored.',
+    ].join('\n'), [-60, -300], 560, 280),
     subTrigger(k, [0, 0], [['message_id', 'string'], ['attachment_sha256', 'string']]),
     codeNode(k, 'Compute duplicate key', [220, 0], embed(['duplicate-key'], `
 const { duplicateKey } = __require('./duplicate-key');
 return $input.all().map((item) => ({
   json: {
     idempotency_key: duplicateKey(item.json.message_id, item.json.attachment_sha256),
+    attachment_sha256: item.json.attachment_sha256,
   },
 }));`)),
-    postgresQuery(k, 'Find invoice with this key', [440, 0],
-      'SELECT id FROM invoices WHERE idempotency_key = $1 LIMIT 1;',
-      '={{ [$json.idempotency_key] }}', { alwaysOutputData: true }),
+    postgresQuery(k, 'Find invoice with this key or PDF', [440, 0], [
+      "SELECT id, CASE WHEN idempotency_key = $1 THEN 'SAME_EMAIL_AND_PDF' ELSE 'SAME_PDF_OTHER_EMAIL' END AS match",
+      'FROM invoices',
+      'WHERE idempotency_key = $1 OR attachment_sha256 = $2',
+      'ORDER BY (idempotency_key = $1) DESC, id',
+      'LIMIT 1;',
+    ].join('\n'), '={{ [$json.idempotency_key, $json.attachment_sha256] }}', { alwaysOutputData: true }),
     codeNode(k, 'Return duplicate check result', [660, 0], embed(['duplicate-key'], `
 const { duplicateCheckResult } = __require('./duplicate-key');
 const key = $('Compute duplicate key').first().json.idempotency_key;
 const rows = $input.all().map((item) => item.json);
 return [{ json: duplicateCheckResult(key, rows) }];`)),
   ];
-  chain(c, 'When called by another workflow', 'Compute duplicate key', 'Find invoice with this key', 'Return duplicate check result');
-  return workflow(k, nodes, c, { description: 'Sub-workflow: compute the invoice idempotency key and look it up in Postgres. Read-only.' });
+  chain(c, 'When called by another workflow', 'Compute duplicate key', 'Find invoice with this key or PDF', 'Return duplicate check result');
+  return workflow(k, nodes, c, { description: 'Sub-workflow: compute the invoice idempotency key and look the key or the PDF hash up in Postgres. Read-only.' });
 }
 
 // ---------------------------------------------------------------------------
@@ -388,14 +396,14 @@ function buildStore() {
   const nodes = [
     sticky(k, 'Note: what this does', [
       '## sub: store invoice',
-      'Input: `idempotency_key`, `message_id`, `attachment_id`, `filename`, `invoice` (validated object).',
+      'Input: `idempotency_key`, `message_id`, `attachment_id`, `attachment_sha256`, `filename`, `invoice` (validated object).',
       'Output: `{ outcome: STORED|DUPLICATE|CONFLICT, invoice_id, reason }`.',
       '',
-      'One INSERT .. ON CONFLICT DO NOTHING on the unique `idempotency_key`.',
+      'One INSERT .. ON CONFLICT DO NOTHING on the unique `idempotency_key`. The PDF hash is stored so sub: check duplicate can skip the same PDF in a later email.',
       'Same key + same fingerprint = DUPLICATE. Same key + changed payload = CONFLICT: the first row is kept, nothing is overwritten.',
       'If the outcome cannot be read (concurrent insert), the node throws; re-running is safe.',
-    ].join('\n'), [-60, -300], 600, 280),
-    subTrigger(k, [0, 0], [['idempotency_key', 'string'], ['message_id', 'string'], ['attachment_id', 'string'], ['filename', 'string'], ['invoice', 'object']]),
+    ].join('\n'), [-60, -300], 600, 300),
+    subTrigger(k, [0, 0], [['idempotency_key', 'string'], ['message_id', 'string'], ['attachment_id', 'string'], ['attachment_sha256', 'string'], ['filename', 'string'], ['invoice', 'object']]),
     codeNode(k, 'Normalize fields and fingerprint', [240, 0], embed(['normalize'], `
 const { normalizeForStorage } = __require('./normalize');
 return $input.all().map((item) => {
@@ -405,8 +413,9 @@ return $input.all().map((item) => {
     postgresQuery(k, 'Insert invoice if key is new', [480, 0], [
       'WITH ins AS (',
       '  INSERT INTO invoices (idempotency_key, source_message_id, source_attachment_id, filename,',
-      '                        invoice_number, sender, amount, currency, invoice_data, payload_fingerprint, n8n_execution_id)',
-      '  VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::jsonb, $10, $11)',
+      '                        invoice_number, sender, amount, currency, invoice_data, payload_fingerprint, n8n_execution_id,',
+      '                        attachment_sha256)',
+      '  VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::jsonb, $10, $11, $12)',
       '  ON CONFLICT (idempotency_key) DO NOTHING',
       '  RETURNING id, payload_fingerprint',
       ')',
@@ -414,7 +423,7 @@ return $input.all().map((item) => {
       'UNION ALL',
       "SELECT 'existing' AS outcome, i.id, i.payload_fingerprint FROM invoices i",
       'WHERE i.idempotency_key = $1 AND NOT EXISTS (SELECT 1 FROM ins);',
-    ].join('\n'), '={{ [$json.idempotency_key, $json.message_id, $json.attachment_id, $json.filename, $json.invoice_data.invoice_number, $json.invoice_data.sender ?? null, $json.invoice_data.amount, $json.invoice_data.currency, JSON.stringify($json.invoice_data), $json.payload_fingerprint, $execution.id] }}',
+    ].join('\n'), '={{ [$json.idempotency_key, $json.message_id, $json.attachment_id, $json.filename, $json.invoice_data.invoice_number, $json.invoice_data.sender ?? null, $json.invoice_data.amount, $json.invoice_data.currency, JSON.stringify($json.invoice_data), $json.payload_fingerprint, $execution.id, $json.attachment_sha256 || null] }}',
     { alwaysOutputData: true }),
     codeNode(k, 'Classify store outcome', [720, 0], embed(['store-outcome'], `
 const { storeOutcome } = __require('./store-outcome');
@@ -539,6 +548,61 @@ return $input.all().map((item) => ({ json: incidentRow(item.json) }));`)),
 }
 
 // ---------------------------------------------------------------------------
+// sub/export-to-sheet
+// ---------------------------------------------------------------------------
+function buildSheetExport() {
+  const k = 'sheetExport';
+  const c = {};
+  const T = 'When called by another workflow';
+  const nodes = [
+    sticky(k, 'Note: what this does', [
+      '## sub: export to sheet',
+      'Input: `invoice_id`, `invoice_number`, `sender`, `amount`, `currency`, `filename` (strings, from a STORED invoice).',
+      'Output: `{ exported, reason }`.',
+      '',
+      'Appends one row (columns in `code/src/sheet-row.js`) to a Google Sheet through the "Google Sheets (secondary account)" credential.',
+      'Not configured (placeholder id) -> `exported: false`, `SHEET_NOT_CONFIGURED`, nothing called.',
+      'A Sheets error fails this workflow: the error handler logs and alerts; the invoice stays stored and the caller goes on to notify.',
+    ].join('\n'), [-60, -340], 640, 300),
+    sticky(k, 'Note: settings', 'Edit **Sheet settings**: the spreadsheet id (from its URL) and the tab name. The tab must exist; give it a header row with the column names from `code/src/sheet-row.js`.', [640, -340], 380, 180, 4),
+    subTrigger(k, [0, 0], [['invoice_id', 'string'], ['invoice_number', 'string'], ['sender', 'string'], ['amount', 'string'], ['currency', 'string'], ['filename', 'string']]),
+    setNode(k, 'Sheet settings', [220, 0], [
+      ['spreadsheet_id', 'string', 'REPLACE_WITH_SPREADSHEET_ID'],
+      ['sheet_name', 'string', 'Invoices'],
+    ]),
+    codeNode(k, 'Check sheet settings', [440, 0], embed(['sheet-row'], `
+const { sheetConfigIssue } = __require('./sheet-row');
+const settings = $input.first().json;
+return [{ json: { spreadsheet_id: String(settings.spreadsheet_id ?? '').trim(), sheet_name: String(settings.sheet_name ?? '').trim(), config_issue: sheetConfigIssue(settings) } }];`)),
+    ifNode(k, 'Sheet configured?', [660, 0], '={{ $json.config_issue === null }}', IS_TRUE),
+    codeNode(k, 'Build sheet row', [880, -100], embed(['sheet-row'], `
+const { sheetRow } = __require('./sheet-row');
+return [{ json: sheetRow($('${T}').first().json, $execution.id) }];`)),
+    node(k, 'Append row to sheet', 'n8n-nodes-base.googleSheets', V.googleSheets, [1100, -100], {
+      resource: 'sheet',
+      operation: 'append',
+      documentId: { __rl: true, mode: 'id', value: "={{ $('Check sheet settings').first().json.spreadsheet_id }}" },
+      sheetName: { __rl: true, mode: 'name', value: "={{ $('Check sheet settings').first().json.sheet_name }}" },
+      columns: { mappingMode: 'autoMapInputData', value: {}, matchingColumns: [], schema: [] },
+      options: {},
+    }, { credentials: CRED.sheets }),
+    setNode(k, 'Return export result: appended', [1320, -100], [
+      ['exported', 'boolean', '={{ true }}'],
+      ['reason', 'string', '={{ null }}'],
+    ]),
+    setNode(k, 'Return export result: skipped', [880, 120], [
+      ['exported', 'boolean', '={{ false }}'],
+      ['reason', 'string', "={{ $('Check sheet settings').first().json.config_issue }}"],
+    ]),
+  ];
+  chain(c, T, 'Sheet settings', 'Check sheet settings', 'Sheet configured?');
+  connect(c, 'Sheet configured?', 'Build sheet row', 0);
+  connect(c, 'Sheet configured?', 'Return export result: skipped', 1);
+  chain(c, 'Build sheet row', 'Append row to sheet', 'Return export result: appended');
+  return workflow(k, nodes, c, { description: 'Sub-workflow: append one row per stored invoice to a Google Sheet. Optional: skipped while not configured.' });
+}
+
+// ---------------------------------------------------------------------------
 // invoice-intake (orchestrator)
 // ---------------------------------------------------------------------------
 function buildIntake() {
@@ -549,15 +613,15 @@ function buildIntake() {
   const nodes = [
     sticky(k, 'Note: overview', [
       '## invoice intake (orchestrator)',
-      'Gmail -> one item per PDF -> check duplicate -> extract -> validate -> store -> notify.',
+      'Gmail -> one item per PDF -> check duplicate -> extract -> validate -> store -> export to sheet (stored only) -> notify.',
       'This workflow only routes. All rules live in the sub-workflows and `code/src`.',
       'Errors anywhere go to **error handler**.',
       'Contracts: `docs/architecture.md`.',
     ].join('\n'), [-80, -460], 560, 220, 6),
     sticky(k, 'Note: 1 intake', '### 1. Intake\nPolls the "Gmail (secondary account)" inbox for new mail with a PDF attachment, splits each PDF into its own item and hashes its bytes.', [-80, -200], 680, 160),
-    sticky(k, 'Note: 2 dedupe', '### 2. Duplicate check\nSame email + same PDF bytes = same key. Already stored -> skip, no AI call, no email.', [640, -200], 680, 160),
+    sticky(k, 'Note: 2 dedupe', '### 2. Duplicate check\nSame email + same PDF bytes, or the same PDF bytes already stored from another email -> skip, no AI call, no email.', [640, -200], 680, 160),
     sticky(k, 'Note: 3 extract validate', '### 3. Extract and validate\nGemini extraction behind a daily cap, then validation rules. Anything uncertain -> REVIEW_REQUIRED notification, nothing stored.', [1360, -200], 680, 160),
-    sticky(k, 'Note: 4 store notify', '### 4. Store and notify\nIdempotent insert. STORED and CONFLICT send an email; a DUPLICATE found at insert time (race) is skipped.', [2080, -200], 900, 160),
+    sticky(k, 'Note: 4 store notify', '### 4. Store, export and notify\nIdempotent insert. STORED rows are appended to the Google Sheet (optional; a Sheets error is alerted by the error handler and does not stop the email). STORED and CONFLICT send an email; a DUPLICATE found at insert time (race) is skipped.', [2080, -200], 1120, 180),
     node(k, 'Watch inbox for emails with PDF', 'n8n-nodes-base.gmailTrigger', V.gmailTrigger, [0, 0], {
       pollTimes: { item: [{ mode: 'everyMinute' }] },
       simple: false,
@@ -614,6 +678,7 @@ return $input.all().map((item, i) => {
       ['idempotency_key', 'string', fromSrc('idempotency_key')],
       ['message_id', 'string', fromSrc('message_id')],
       ['attachment_id', 'string', fromSrc('attachment_id')],
+      ['attachment_sha256', 'string', fromSrc('attachment_sha256')],
       ['filename', 'string', fromSrc('filename')],
       ['invoice', 'object', '={{ $json.invoice }}'],
     ]),
@@ -627,15 +692,28 @@ return $input.all().map((item, i) => {
       },
       options: {},
     }),
-    setNode(k, 'Prepare notification: stored or conflict', [2600, -40], [
-      ['status', 'string', '={{ $json.outcome }}'],
-      ['invoice_id', 'string', '={{ $json.invoice_id }}'],
+    {
+      // A failed export must not stop the notification: the sub-workflow's own error workflow
+      // (error handler) already logs and alerts the failure.
+      ...callSub(k, 'Call: Export invoice to sheet', [2600, -140], WF.sheetExport, [
+        ['invoice_id', 'string', '={{ String($json.invoice_id) }}'],
+        ['invoice_number', 'string', "={{ $('Call: Validate invoice').item.json.invoice.invoice_number }}"],
+        ['sender', 'string', "={{ $('Call: Validate invoice').item.json.invoice.sender }}"],
+        ['amount', 'string', "={{ String($('Call: Validate invoice').item.json.invoice.amount) }}"],
+        ['currency', 'string', "={{ $('Call: Validate invoice').item.json.invoice.currency }}"],
+        ['filename', 'string', fromSrc('filename')],
+      ]),
+      onError: 'continueRegularOutput',
+    },
+    setNode(k, 'Prepare notification: stored or conflict', [2860, -40], [
+      ['status', 'string', "={{ $('Call: Store invoice').item.json.outcome }}"],
+      ['invoice_id', 'string', "={{ $('Call: Store invoice').item.json.invoice_id }}"],
       ['invoice_number', 'string', "={{ $('Call: Validate invoice').item.json.invoice.invoice_number }}"],
       ['sender', 'string', "={{ $('Call: Validate invoice').item.json.invoice.sender }}"],
       ['amount', 'string', "={{ String($('Call: Validate invoice').item.json.invoice.amount) }}"],
       ['currency', 'string', "={{ $('Call: Validate invoice').item.json.invoice.currency }}"],
       ['filename', 'string', fromSrc('filename')],
-      ['issues', 'array', "={{ $json.reason ? [$json.reason] : [] }}"],
+      ['issues', 'array', "={{ $('Call: Store invoice').item.json.reason ? [$('Call: Store invoice').item.json.reason] : [] }}"],
     ]),
     setNode(k, 'Prepare notification: review needed', [2120, 240], [
       ['status', 'string', 'REVIEW_REQUIRED'],
@@ -648,7 +726,7 @@ return $input.all().map((item, i) => {
       // Extraction error code first (e.g. DAILY_AI_CAP_REACHED, OCR_REQUIRED), then validation issue codes.
       ['issues', 'array', "={{ [$('Call: Extract invoice fields').item.json.error_code, ...$json.issues.map((i) => i.code)].filter(Boolean) }}"],
     ]),
-    callSub(k, 'Call: Send invoice notification', [2860, 100], WF.notify, [
+    callSub(k, 'Call: Send invoice notification', [3120, 100], WF.notify, [
       ['status', 'string', '={{ $json.status }}'],
       ['invoice_number', 'string', '={{ $json.invoice_number }}'],
       ['sender', 'string', '={{ $json.sender }}'],
@@ -658,11 +736,11 @@ return $input.all().map((item, i) => {
       ['filename', 'string', '={{ $json.filename }}'],
       ['issues', 'array', '={{ $json.issues }}'],
     ]),
-    setNode(k, 'Final status: notified', [3080, 100], [
+    setNode(k, 'Final status: notified', [3340, 100], [
       ['idempotency_key', 'string', fromSrc('idempotency_key')],
       ['final_status', 'string', "={{ $('Call: Send invoice notification').item.json.notified ? 'NOTIFIED' : 'NOTIFY_FAILED' }}"],
     ]),
-    setNode(k, 'Final status: duplicate skipped', [2860, -160], [
+    setNode(k, 'Final status: duplicate skipped', [3120, -300], [
       ['idempotency_key', 'string', fromSrc('idempotency_key')],
       ['final_status', 'string', 'DUPLICATE_SKIPPED'],
     ]),
@@ -674,7 +752,8 @@ return $input.all().map((item, i) => {
   connect(c, 'Invoice valid?', 'Call: Store invoice', 0);
   connect(c, 'Invoice valid?', 'Prepare notification: review needed', 1);
   connect(c, 'Call: Store invoice', 'Route by store outcome');
-  connect(c, 'Route by store outcome', 'Prepare notification: stored or conflict', 0);
+  connect(c, 'Route by store outcome', 'Call: Export invoice to sheet', 0);
+  connect(c, 'Call: Export invoice to sheet', 'Prepare notification: stored or conflict');
   connect(c, 'Route by store outcome', 'Prepare notification: stored or conflict', 1);
   connect(c, 'Route by store outcome', 'Final status: duplicate skipped', 2);
   connect(c, 'Prepare notification: stored or conflict', 'Call: Send invoice notification');
@@ -685,7 +764,7 @@ return $input.all().map((item, i) => {
 
 // ---------------------------------------------------------------------------
 function buildAll() {
-  return [buildIntake(), buildCheckDuplicate(), buildExtract(), buildValidate(), buildStore(), buildNotify(), buildErrorHandler()];
+  return [buildIntake(), buildCheckDuplicate(), buildExtract(), buildValidate(), buildStore(), buildSheetExport(), buildNotify(), buildErrorHandler()];
 }
 
 function fileFor(wf) {
