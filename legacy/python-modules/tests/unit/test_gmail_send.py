@@ -54,7 +54,7 @@ def _context(mode=RunMode.REAL):
 
 
 def _payload(**changes):
-    return {"idempotency_key": "source-event-123:ack", "to": "lawnguyenit@gmail.com",
+    return {"idempotency_key": "source-event-123:ack", "to": "owner@example.invalid",
             "subject": "Synthetic acknowledgement", "text_body": "We received your test enquiry.", **changes}
 
 
@@ -78,7 +78,7 @@ def test_sends_one_plain_text_message_and_redacts_outbox_after_provider_confirma
         raw_message = json.loads(raw)["raw"]
         padded = raw_message + "=" * (-len(raw_message) % 4)
         message = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(padded))
-        assert message["To"] == "lawnguyenit@gmail.com"
+        assert message["To"] == "owner@example.invalid"
         assert message["Subject"] == "Synthetic acknowledgement"
         assert message.get_content().strip() == "We received your test enquiry."
         return httpx.Response(200, json={"id": "gmail-message-123", "threadId": "thread-123"})
@@ -96,7 +96,7 @@ def test_sends_one_plain_text_message_and_redacts_outbox_after_provider_confirma
     assert store.intent["state"] == "SENT"
     assert store.intent["payload"] == {}
     assert store.redactions == 1
-    assert "lawnguyenit@gmail.com" not in str(result.model_dump())
+    assert "owner@example.invalid" not in str(result.model_dump())
     assert "test enquiry" not in str(result.model_dump())
 
 
@@ -279,7 +279,7 @@ def test_real_mode_requires_gmail_send_credential():
 
 def test_account_scope_must_not_be_an_email_or_arbitrary_identifier():
     module, client = _module(lambda _request: httpx.Response(200, json={"id": "x"}))
-    module.account_scope = "lawnguyenit@gmail.com"
+    module.account_scope = "owner@example.invalid"
     try:
         result = module.execute(_payload(), _context(RunMode.DRY_RUN))
     finally:
