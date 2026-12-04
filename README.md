@@ -2,7 +2,7 @@
 
 An n8n automation that reads invoice PDFs from Gmail, extracts the fields with Gemini, validates them, stores them in PostgreSQL without duplicates, and sends a notification email.
 
-**Status:** built and tested locally with synthetic fixtures. Not yet run against live Gmail or Gemini (that needs the owner's credentials). Not a client deployment. Details in [Status](#status).
+**Status:** built and tested locally with synthetic fixtures, then run end to end against live Gmail and Gemini on the author's local n8n with synthetic invoice emails (2026-12-04). Not a client deployment. Details in [Status](#status).
 
 Author: Lam-Nguyen Nguyen. CV: https://cv.lnit.id.vn
 
@@ -12,7 +12,7 @@ Author: Lam-Nguyen Nguyen. CV: https://cv.lnit.id.vn
 
 - Đây là một automation trên n8n: nhận email có hóa đơn PDF qua Gmail, trích xuất thông tin bằng Gemini, kiểm tra, lưu vào PostgreSQL (không lưu trùng), rồi gửi email thông báo. Email trùng được bỏ qua; mọi lỗi được ghi vào bảng sự cố và gửi cảnh báo.
 - Cấu trúc: một workflow điều phối (`invoice intake`), 5 sub-workflow (kiểm tra trùng, trích xuất, kiểm tra hợp lệ, lưu, thông báo) và một workflow xử lý lỗi. Các luật nghiệp vụ nằm trong `code/` (JavaScript thuần, có test) và được nhúng vào các node Code.
-- Trạng thái: đã xây và kiểm thử cục bộ bằng dữ liệu giả (42 test code, 28 test công cụ, chạy thử trên n8n 2.49.8 và Postgres thật). Chưa chạy với Gmail và Gemini thật vì cần thông tin đăng nhập của chủ dự án. Chưa triển khai cho khách hàng.
+- Trạng thái: đã xây và kiểm thử cục bộ bằng dữ liệu giả (42 test code, 28 test công cụ, chạy thử trên n8n 2.49.8 và Postgres thật). Ngày 2026-12-04 đã chạy thật từ đầu đến cuối với Gmail và Gemini thật (email hóa đơn giả gửi vào hộp thư phụ của tác giả): lưu hóa đơn, bỏ qua email trùng, PDF hỏng chuyển sang xem lại, email thông báo đã tới. Chưa triển khai cho khách hàng.
 - Mã được viết bằng công cụ AI (Claude, Codex) theo thiết kế và yêu cầu của tác giả; tác giả và các agent kiểm tra độc lập rà soát và kiểm thử. Giai đoạn trước (thư viện Python) được giữ trong `docs/history/` và `legacy/`.
 
 ## What it does
@@ -70,16 +70,17 @@ The orchestrator only routes; each sub-workflow has one responsibility, declared
 | Daily Gemini call cap, reserved atomically in Postgres | Unit tests; smoke run with the ledger seeded at the limit: `DAILY_AI_CAP_REACHED`, ledger unchanged; SQL reservation run directly with limit 2 (1, 2, then no row) |
 | Unreadable input never stored: image-only PDF, corrupt PDF, uncertain fields go to `REVIEW_REQUIRED` | Unit tests; smoke runs gave `OCR_REQUIRED` and `UNREADABLE_PDF` |
 | Failures logged without personal data and alerted | Unit tests of masking; smoke run of an error handler copy wrote an incident row with e-mail address and digit runs masked |
+| Live end to end (Gmail trigger -> Gemini -> Postgres -> Gmail notification) | 2026-12-04 run on the author's local n8n with synthetic invoice emails to a secondary mailbox: STORED, DUPLICATE_SKIPPED on re-read (no extra AI call), corrupt PDF to review, notifications received. Details in [architecture.md](docs/architecture.md#live-run-2026-12-04) |
 | Workflows stable in git | `scripts/n8n-normalize.js --check`, `n8n-lint.js`, `n8n-docs.js --check`; round trip import/export on n8n 2.49.8 gave identical files (recorded in the tooling report) |
 
-Counts re-run on 2026-11-27: `cd code && node --test` 42 tests, 42 pass; `node --test scripts/test/*.test.js` 28 tests, 28 pass; lint, normalize check and docs check pass on 7 workflow files. CI runs the same static checks plus the round trip (`.github/workflows/n8n-checks.yml`). Gmail read/send and Gemini were replaced in the smoke runs, so none of the rows above covers those calls.
+Counts re-run on 2026-11-27: `cd code && node --test` 42 tests, 42 pass; `node --test scripts/test/*.test.js` 28 tests, 28 pass; lint, normalize check and docs check pass on 7 workflow files. CI runs the same static checks plus the round trip (`.github/workflows/n8n-checks.yml`). Gmail read/send and Gemini were replaced in the smoke runs; the live-run row is the only one that covers those calls.
 
 ## Status
 
 - Built and tested locally with synthetic fixtures (`tests/fixtures/`) on a throwaway n8n 2.49.8 and Postgres.
-- **Not yet run against live Gmail or Gemini.** That needs the owner's credentials. The Gemini request schema, model id (`gemini-2.5-flash`) and response parsing are tested only against fixtures; the `STORED` path through the whole orchestrator has not run because it needs a real Gemini answer.
+- **Run once against live Gmail and Gemini** (2026-12-04, synthetic invoices, the author's secondary mailbox): the `STORED` path through the whole orchestrator worked with `gemini-3.5-flash`. The first attempt failed because Google had retired `gemini-2.5-flash` for new API users; it went to review as designed and the default model was changed. Not run live: the error handler, `CONFLICT`, the daily cap.
 - Not a client deployment and not used in production.
-- Open limits (full list in [architecture.md](docs/architecture.md#known-limits)): if Gmail send fails after a successful store, a re-run skips the notification (L1); PDFs beyond 100 pages are truncated without a review flag; the call cap counts attempts, not money.
+- Open limits (full list in [architecture.md](docs/architecture.md#known-limits)): if Gmail send fails after a successful store, a re-run skips the notification (L1); the same invoice in two different emails is stored twice (L6); re-publishing the orchestrator re-reads recent mail (L7); PDFs beyond 100 pages are truncated without a review flag; the call cap counts attempts, not money.
 - The PDF text goes to Gemini. Check Google's API terms and data region before using real invoices.
 
 ## Run it in 10 minutes

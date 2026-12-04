@@ -8,7 +8,9 @@ The rules (validation, normalization, duplicate key, AI-call cap) are plain Java
 (`legacy/python-modules/`).
 
 Status: built and smoke-tested on a local throwaway n8n 2.49.8 and Postgres 16 with
-synthetic fixtures. No call to Gmail or Gemini has been made (see "Mocked vs real").
+synthetic fixtures (2026-11-27), then run once end to end against live Gmail and Gemini
+on the owner's local n8n with synthetic invoice emails (2026-12-04, see "How this was
+verified"). Not a client deployment.
 
 ## Flow
 
@@ -82,7 +84,8 @@ statement snapshot), the node throws; the error handler records it and a re-run 
 AI-call cap: before every Gemini call, `INSERT INTO ai_call_ledger ... ON CONFLICT DO UPDATE
 SET calls = calls + 1 WHERE calls < limit RETURNING calls` reserves one call atomically. No
 row back = cap reached, no call. The limit (default 50) and the model id
-(default `gemini-2.5-flash`, not checked against Google's current list) are in the
+(default `gemini-3.5-flash`; on 2026-12-04 Google returned 404 "no longer available to new
+users" for `gemini-2.5-flash` and `gemini-2.5-flash-lite`, so check the id against your key) are in the
 **Extraction settings** node. It counts attempts per database day, not tokens or money.
 
 ## Error path
@@ -115,8 +118,8 @@ using real invoices.
 
 | Part | State |
 | --- | --- |
-| Gmail Trigger, Gmail send | Real n8n nodes, credential placeholder "Gmail (secondary account)". **Never run** against Gmail. In the smoke test they were replaced by a Code node and a No-Op node. |
-| Gemini call | Real HTTP Request node to `generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`, credential "Gemini API" (type `googlePalmApi`, key sent as `?key=`). **Never called.** The request schema and response parsing are unit-tested only. |
+| Gmail Trigger, Gmail send | Real n8n nodes, credential "Gmail (secondary account)". Run against the owner's secondary Gmail account on 2026-12-04 (trigger read the test emails, notifications arrived). In the 2026-11-27 smoke test they were replaced by a Code node and a No-Op node. |
+| Gemini call | Real HTTP Request node to `generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`, credential "Gemini API" (type `googlePalmApi`). Called live on 2026-12-04 with `gemini-3.5-flash`: the strict response schema was accepted and the answer parsed into a stored record. Request schema and parsing are also unit-tested. |
 | PDF text, hashing, routing, Postgres writes, cap, incident row | Run for real in the smoke test (local n8n + local Postgres). |
 | Credentials | Name placeholders only; on import n8n attaches credentials by name and type. |
 
@@ -158,6 +161,11 @@ Changed:
 - L3: `current_date` of the database decides the day; set the server TimeZone deliberately.
 - L4: the Gmail Trigger polls every minute and only sees mail after the workflow is
   published; mail that arrived while it was unpublished is not backfilled.
+- L6: the idempotency key is per email + PDF. The same invoice PDF arriving in two different
+  emails is stored twice (two rows, same invoice number). Seen live on 2026-12-04.
+- L7: re-importing or re-publishing `invoice intake` resets the Gmail Trigger's poll state, so
+  recent matching mail is read again. Stored items are skipped as duplicates (no AI call), but
+  items that ended in review are processed and notified again. Seen live on 2026-12-04.
 - L5: sub-workflows must be **published** before the orchestrator can call them
   (n8n 2.x: "Workflow is not active and cannot be executed"); publishing needs the
   referenced credentials to exist.
@@ -174,6 +182,27 @@ cd code && node --test                    # unit tests + drift check against the
 
 Editing in the n8n UI and exporting with `scripts/n8n-export.js` also works, but the next
 generator run overwrites those edits; port them into the generator.
+
+## Live run (2026-12-04)
+
+Owner's local n8n 2.49.8 + Postgres 18 (`infra/docker-compose.yml`), all seven workflows
+imported with `scripts/n8n-import.js` and published, recipients set to the owner's own
+secondary mailbox in the local copy only. Synthetic emails were sent from that mailbox to
+itself with the fixture PDFs attached:
+
+- `synthetic_corrupt.pdf` -> `UNREADABLE_PDF`, review notification, no Gemini call.
+- `synthetic_invoice.pdf` with `gemini-2.5-flash` -> Gemini 404 (model retired for new users)
+  -> `PROVIDER_REQUEST_FAILED` -> review notification, nothing stored. The model default was
+  changed to `gemini-3.5-flash`.
+- `synthetic_invoice.pdf` with `gemini-3.5-flash` (two emails) -> `STORED` twice (INV-1001,
+  1200 USD, one row per email, see L6), "Invoice stored" notification for each.
+- Trigger poll state moved back 20 minutes and n8n restarted: three emails re-read, both
+  stored invoices -> `DUPLICATE_SKIPPED` (ledger stayed at 3 calls, no new row), corrupt PDF
+  -> review again (see L7).
+- Inbox afterwards: 2 "Invoice stored" and 4 "Invoice needs manual review" messages, matching
+  the runs above. `incident_log` stayed empty.
+- Not run live: the error handler (no workflow failed), `CONFLICT`, `OCR_REQUIRED`, the daily
+  cap, n8n UI editing.
 
 ## How this was verified (2026-11-27)
 
