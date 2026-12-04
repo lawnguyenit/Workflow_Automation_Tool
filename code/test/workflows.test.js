@@ -29,6 +29,7 @@ const KNOWN = {
   'n8n-nodes-base.crypto': [1, 2],
   'n8n-nodes-base.errorTrigger': [1],
   'n8n-nodes-base.stickyNote': [1],
+  'n8n-nodes-base.googleSheets': [4, 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7],
 };
 
 test('committed workflow files match the generator output (normalized)', (t) => {
@@ -40,14 +41,14 @@ test('committed workflow files match the generator output (normalized)', (t) => 
 });
 
 test('every node uses a known type/version and a descriptive unique name; sub names start with "sub: "', () => {
-  for (const key of ['checkDuplicate', 'extract', 'validate', 'store', 'notify']) assert.match(all[key].name, /^sub: /);
+  for (const key of ['checkDuplicate', 'extract', 'validate', 'store', 'sheetExport', 'notify']) assert.match(all[key].name, /^sub: /);
   for (const wf of Object.values(all)) {
     const names = wf.nodes.map((n) => n.name);
     assert.equal(new Set(names).size, names.length, `${wf.name}: duplicate node names`);
     for (const n of wf.nodes) {
       assert.ok(KNOWN[n.type], `${wf.name}/${n.name}: unknown type ${n.type}`);
       assert.ok(KNOWN[n.type].includes(n.typeVersion), `${wf.name}/${n.name}: ${n.type} v${n.typeVersion} not in n8n 2.49.8`);
-      assert.doesNotMatch(n.name, /^(Code|Set|If|Switch|Postgres|HTTP Request|Gmail|Edit Fields|Execute Workflow)\d*$/, `${wf.name}: default node name ${n.name}`);
+      assert.doesNotMatch(n.name, /^(Code|Set|If|Switch|Postgres|HTTP Request|Gmail|Edit Fields|Execute Workflow|Google Sheets)\d*$/, `${wf.name}: default node name ${n.name}`);
     }
   }
 });
@@ -79,14 +80,14 @@ test('credentials are name placeholders only', () => {
     for (const n of wf.nodes) {
       for (const ref of Object.values(n.credentials ?? {})) {
         assert.deepEqual(Object.keys(ref), ['name']);
-        assert.ok(['Gmail (secondary account)', 'Gemini API', 'Postgres (local)'].includes(ref.name), ref.name);
+        assert.ok(['Gmail (secondary account)', 'Gemini API', 'Postgres (local)', 'Google Sheets (secondary account)'].includes(ref.name), ref.name);
       }
     }
   }
 });
 
 test('each sub-workflow declares typed inputs and each call maps exactly those inputs', () => {
-  const subs = ['checkDuplicate', 'extract', 'validate', 'store', 'notify'];
+  const subs = ['checkDuplicate', 'extract', 'validate', 'store', 'sheetExport', 'notify'];
   const declared = {};
   for (const key of subs) {
     const trigger = all[key].nodes.filter((n) => n.type === 'n8n-nodes-base.executeWorkflowTrigger');
@@ -97,7 +98,7 @@ test('each sub-workflow declares typed inputs and each call maps exactly those i
     declared[all[key].name] = values;
   }
   const calls = Object.values(all).flatMap((wf) => wf.nodes.filter((n) => n.type === 'n8n-nodes-base.executeWorkflow'));
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   for (const call of calls) {
     assert.ok(call.parameters.workflowId.value.startsWith(REF), call.name);
     const target = call.parameters.workflowId.value.slice(REF.length);
@@ -163,4 +164,26 @@ test('orchestrator re-attaches the PDF binary from the split node (Crypto hash o
   const n = all.intake.nodes.find((x) => x.name === 'Attach duplicate result to PDF');
   assert.match(n.parameters.jsCode, /\$\('Split one item per PDF attachment'\)\.itemMatching\(i\)/);
   assert.match(n.parameters.jsCode, /binary: split\.binary/);
+});
+
+test('sheet export: only STORED goes to the export, a failed export still notifies, nothing is sent while not configured', () => {
+  const c = all.intake.connections;
+  assert.deepEqual(c['Route by store outcome'].main[0].map((l) => l.node), ['Call: Export invoice to sheet']);
+  assert.deepEqual(c['Route by store outcome'].main[1].map((l) => l.node), ['Prepare notification: stored or conflict']);
+  assert.deepEqual(c['Call: Export invoice to sheet'].main[0].map((l) => l.node), ['Prepare notification: stored or conflict']);
+  const call = all.intake.nodes.find((n) => n.name === 'Call: Export invoice to sheet');
+  assert.equal(call.onError, 'continueRegularOutput');
+  const sx = all.sheetExport;
+  assert.deepEqual(sx.connections['Sheet configured?'].main[0].map((l) => l.node), ['Build sheet row']);
+  assert.deepEqual(sx.connections['Sheet configured?'].main[1].map((l) => l.node), ['Return export result: skipped']);
+  const settings = sx.nodes.find((n) => n.name === 'Sheet settings');
+  assert.match(JSON.stringify(settings.parameters), /REPLACE_WITH_SPREADSHEET_ID/);
+});
+
+test('check duplicate looks up the key and the PDF hash; store writes the PDF hash', () => {
+  const q = all.checkDuplicate.nodes.find((n) => n.type === 'n8n-nodes-base.postgres');
+  assert.match(q.parameters.query, /idempotency_key = \$1 OR attachment_sha256 = \$2/);
+  const ins = all.store.nodes.find((n) => n.type === 'n8n-nodes-base.postgres');
+  assert.match(ins.parameters.query, /attachment_sha256\)/);
+  assert.match(ins.parameters.options.queryReplacement, /attachment_sha256/);
 });

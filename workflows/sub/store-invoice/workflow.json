@@ -36,9 +36,9 @@
       "parameters": {
         "operation": "executeQuery",
         "options": {
-          "queryReplacement": "={{ [$json.idempotency_key, $json.message_id, $json.attachment_id, $json.filename, $json.invoice_data.invoice_number, $json.invoice_data.sender ?? null, $json.invoice_data.amount, $json.invoice_data.currency, JSON.stringify($json.invoice_data), $json.payload_fingerprint, $execution.id] }}"
+          "queryReplacement": "={{ [$json.idempotency_key, $json.message_id, $json.attachment_id, $json.filename, $json.invoice_data.invoice_number, $json.invoice_data.sender ?? null, $json.invoice_data.amount, $json.invoice_data.currency, JSON.stringify($json.invoice_data), $json.payload_fingerprint, $execution.id, $json.attachment_sha256 || null] }}"
         },
-        "query": "WITH ins AS (\n  INSERT INTO invoices (idempotency_key, source_message_id, source_attachment_id, filename,\n                        invoice_number, sender, amount, currency, invoice_data, payload_fingerprint, n8n_execution_id)\n  VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::jsonb, $10, $11)\n  ON CONFLICT (idempotency_key) DO NOTHING\n  RETURNING id, payload_fingerprint\n)\nSELECT 'inserted' AS outcome, id, payload_fingerprint FROM ins\nUNION ALL\nSELECT 'existing' AS outcome, i.id, i.payload_fingerprint FROM invoices i\nWHERE i.idempotency_key = $1 AND NOT EXISTS (SELECT 1 FROM ins);"
+        "query": "WITH ins AS (\n  INSERT INTO invoices (idempotency_key, source_message_id, source_attachment_id, filename,\n                        invoice_number, sender, amount, currency, invoice_data, payload_fingerprint, n8n_execution_id,\n                        attachment_sha256)\n  VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9::jsonb, $10, $11, $12)\n  ON CONFLICT (idempotency_key) DO NOTHING\n  RETURNING id, payload_fingerprint\n)\nSELECT 'inserted' AS outcome, id, payload_fingerprint FROM ins\nUNION ALL\nSELECT 'existing' AS outcome, i.id, i.payload_fingerprint FROM invoices i\nWHERE i.idempotency_key = $1 AND NOT EXISTS (SELECT 1 FROM ins);"
       },
       "credentials": {
         "postgres": {
@@ -71,8 +71,8 @@
       ],
       "parameters": {
         "color": 7,
-        "content": "## sub: store invoice\nInput: `idempotency_key`, `message_id`, `attachment_id`, `filename`, `invoice` (validated object).\nOutput: `{ outcome: STORED|DUPLICATE|CONFLICT, invoice_id, reason }`.\n\nOne INSERT .. ON CONFLICT DO NOTHING on the unique `idempotency_key`.\nSame key + same fingerprint = DUPLICATE. Same key + changed payload = CONFLICT: the first row is kept, nothing is overwritten.\nIf the outcome cannot be read (concurrent insert), the node throws; re-running is safe.",
-        "height": 280,
+        "content": "## sub: store invoice\nInput: `idempotency_key`, `message_id`, `attachment_id`, `attachment_sha256`, `filename`, `invoice` (validated object).\nOutput: `{ outcome: STORED|DUPLICATE|CONFLICT, invoice_id, reason }`.\n\nOne INSERT .. ON CONFLICT DO NOTHING on the unique `idempotency_key`. The PDF hash is stored so sub: check duplicate can skip the same PDF in a later email.\nSame key + same fingerprint = DUPLICATE. Same key + changed payload = CONFLICT: the first row is kept, nothing is overwritten.\nIf the outcome cannot be read (concurrent insert), the node throws; re-running is safe.",
+        "height": 300,
         "width": 600
       }
     },
@@ -99,6 +99,10 @@
             },
             {
               "name": "attachment_id",
+              "type": "string"
+            },
+            {
+              "name": "attachment_sha256",
               "type": "string"
             },
             {

@@ -1,8 +1,9 @@
 'use strict';
 // Duplicate / idempotency key for one invoice attachment:
 //   sha256("<gmail message id>\n<sha256 of the attachment bytes>")
-// The same PDF re-sent in a new email gets a new key on purpose (different message);
-// the same email re-delivered or re-polled gets the same key.
+// The same email re-delivered or re-polled gets the same key. The same PDF re-sent in a new
+// email gets a new key, so sub: check duplicate also looks the PDF hash up on its own
+// (invoices.attachment_sha256) and reports SAME_PDF_OTHER_EMAIL before any AI call.
 
 const { sha256Hex } = require('./sha256');
 
@@ -16,14 +17,23 @@ function duplicateKey(messageId, attachmentSha256) {
   return sha256Hex(`${messageId.trim()}\n${attachmentSha256}`);
 }
 
-/** Interpret the row list returned by the "find invoice by key" query. */
+const DUPLICATE_REASONS = ['SAME_EMAIL_AND_PDF', 'SAME_PDF_OTHER_EMAIL'];
+
+/**
+ * Interpret the rows of the duplicate lookup query ({ id, match }). A row matching the key
+ * wins over one matching only the PDF hash. Rows without a known match are read as a key
+ * match (older query shape: SELECT id ... WHERE idempotency_key = $1).
+ */
 function duplicateCheckResult(key, rows) {
-  const row = Array.isArray(rows) ? rows.find((r) => r && r.id !== undefined && r.id !== null) : undefined;
+  const found = (Array.isArray(rows) ? rows : []).filter((r) => r && r.id !== undefined && r.id !== null);
+  const reasonOf = (r) => (DUPLICATE_REASONS.includes(r.match) ? r.match : 'SAME_EMAIL_AND_PDF');
+  const row = found.find((r) => reasonOf(r) === 'SAME_EMAIL_AND_PDF') ?? found[0];
   return {
     idempotency_key: key,
     is_duplicate: Boolean(row),
     existing_invoice_id: row ? String(row.id) : null,
+    duplicate_reason: row ? reasonOf(row) : null,
   };
 }
 
-module.exports = { duplicateKey, duplicateCheckResult, HEX64 };
+module.exports = { duplicateKey, duplicateCheckResult, DUPLICATE_REASONS, HEX64 };

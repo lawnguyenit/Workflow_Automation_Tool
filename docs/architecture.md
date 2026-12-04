@@ -23,7 +23,9 @@ flowchart LR
   E --> V[[sub: validate invoice]]
   V -->|not valid| R[Prepare: REVIEW_REQUIRED]
   V -->|valid| ST[[sub: store invoice]]
-  ST -->|STORED / CONFLICT| P[Prepare: stored or conflict]
+  ST -->|STORED| SH[[sub: export to sheet]]
+  SH --> P[Prepare: stored or conflict]
+  ST -->|CONFLICT| P
   ST -->|DUPLICATE race| X
   R --> N[[sub: notify]]
   P --> N
@@ -35,11 +37,12 @@ flowchart LR
 
 | Workflow | File | Calls |
 | --- | --- | --- |
-| `invoice intake` (orchestrator) | `workflows/invoice-intake/workflow.json` | all five sub-workflows |
+| `invoice intake` (orchestrator) | `workflows/invoice-intake/workflow.json` | all six sub-workflows |
 | `sub: check duplicate` | `workflows/sub/check-duplicate/workflow.json` | Postgres (read) |
 | `sub: extract invoice` | `workflows/sub/extract-invoice/workflow.json` | Postgres (`ai_call_ledger`), Gemini REST |
 | `sub: validate invoice` | `workflows/sub/validate-invoice/workflow.json` | nothing |
 | `sub: store invoice` | `workflows/sub/store-invoice/workflow.json` | Postgres (`invoices`) |
+| `sub: export to sheet` | `workflows/sub/export-to-sheet/workflow.json` | Google Sheets (append) |
 | `sub: notify` | `workflows/sub/notify/workflow.json` | Gmail send |
 | `error handler` | `workflows/error-handler/workflow.json` | Postgres (`incident_log`), Gmail send |
 
@@ -59,10 +62,11 @@ fields below") and are called once per item (`mode: each`).
 
 | Sub-workflow | Inputs (type) | Output (always this shape) |
 | --- | --- | --- |
-| check duplicate | `message_id` (string), `attachment_sha256` (string, 64 hex) | `{ idempotency_key, is_duplicate, existing_invoice_id }` |
+| check duplicate | `message_id` (string), `attachment_sha256` (string, 64 hex) | `{ idempotency_key, is_duplicate, existing_invoice_id, duplicate_reason: SAME_EMAIL_AND_PDF\|SAME_PDF_OTHER_EMAIL\|null }` |
 | extract invoice | `idempotency_key`, `message_id`, `attachment_id`, `filename` (string) + binary `invoice_pdf` | `{ record, extraction_status: EXTRACTED\|REVIEW_REQUIRED, error_code }` |
 | validate invoice | `invoice` (object = `record` above) | `{ valid, status: VALID\|REVIEW_REQUIRED, invoice, issues: [{code, field}] }` |
-| store invoice | `idempotency_key`, `message_id`, `attachment_id`, `filename` (string), `invoice` (object) | `{ outcome: STORED\|DUPLICATE\|CONFLICT, invoice_id, reason }` |
+| store invoice | `idempotency_key`, `message_id`, `attachment_id`, `attachment_sha256`, `filename` (string), `invoice` (object) | `{ outcome: STORED\|DUPLICATE\|CONFLICT, invoice_id, reason }` |
+| export to sheet | `invoice_id`, `invoice_number`, `sender`, `amount`, `currency`, `filename` (string) | `{ exported, reason: null\|SHEET_NOT_CONFIGURED\|SHEET_ID_INVALID\|SHEET_NAME_INVALID }`; a Sheets error fails the workflow |
 | notify | `status`, `invoice_number`, `sender`, `amount`, `currency`, `invoice_id`, `filename` (string), `issues` (array of codes) | `{ notified, channel: "gmail", provider_message_id }` |
 
 `error_code` values from extract invoice: `OCR_REQUIRED` (no selectable text),
@@ -73,6 +77,17 @@ Any of these gives a record with `status: REVIEW_REQUIRED`, all invoice fields n
 validation always rejects, so nothing uncertain is stored.
 
 Duplicate key (`code/src/duplicate-key.js`): `sha256(message_id + "\n" + sha256(PDF bytes))`.
+Check duplicate also looks up `invoices.attachment_sha256` (schema v2,
+`infra/postgres/20-invoice-pdf-hash.sql`): the same PDF bytes already stored from another
+email give `is_duplicate: true`, `duplicate_reason: SAME_PDF_OTHER_EMAIL`, so the item is
+skipped before any AI call. A key match wins over a PDF-hash match.
+
+Sheet export (`code/src/sheet-row.js`): only `STORED` outcomes are exported, after the insert
+and before the notification. Columns: `exported_at, invoice_id, invoice_number, sender, amount,
+currency, filename, n8n_execution_id`. While **Sheet settings** holds the placeholder id the
+workflow returns `SHEET_NOT_CONFIGURED` and calls nothing. A Sheets error fails the
+sub-workflow, so its error workflow logs and alerts it; the orchestrator calls it with
+`onError: continueRegularOutput` and goes on to notify.
 The same email polled twice gives the same key; the same PDF in a new email is a new invoice.
 
 Store (`code/src/store-outcome.js` + one SQL statement): `INSERT ... ON CONFLICT
@@ -107,12 +122,14 @@ created by `00-create-n8n-db.sql`).
 
 | Table | Content | Not stored |
 | --- | --- | --- |
-| `invoices` | idempotency key (unique), Gmail message id, attachment key, filename, invoice number, sender, amount, currency, normalized JSON, fingerprint, n8n execution id | email body, subject, sender address, PDF bytes, PDF text |
+| `invoices` | idempotency key (unique), PDF sha256 (indexed, not unique; NULL for rows stored before schema v2), Gmail message id, attachment key, filename, invoice number, sender, amount, currency, normalized JSON, fingerprint, n8n execution id | email body, subject, sender address, PDF bytes, PDF text |
 | `ai_call_ledger` | (day, provider) -> number of reserved calls | prompts, responses |
 | `incident_log` | ids, node name, error class, masked message, `acknowledged_at` | item data |
 
 The PDF text is sent to Gemini (Google). Check the Gemini API terms and data region before
-using real invoices.
+using real invoices. The Sheet export copies invoice number, sender (the issuer name from the
+invoice), amount, currency and filename into a Google Sheet; whoever the Sheet is shared with
+can read them.
 
 ## Mocked vs real
 
@@ -120,6 +137,7 @@ using real invoices.
 | --- | --- |
 | Gmail Trigger, Gmail send | Real n8n nodes, credential "Gmail (secondary account)". Run against the owner's secondary Gmail account on 2026-12-04 (trigger read the test emails, notifications arrived). In the 2026-11-27 smoke test they were replaced by a Code node and a No-Op node. |
 | Gemini call | Real HTTP Request node to `generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`, credential "Gemini API" (type `googlePalmApi`). Called live on 2026-12-04 with `gemini-3.5-flash`: the strict response schema was accepted and the answer parsed into a stored record. Request schema and parsing are also unit-tested. |
+| Google Sheets append | Real Google Sheets node (v4.7), credential "Google Sheets (secondary account)". Run live on 2026-12-04: one row appended; with a missing tab it failed, was logged and alerted, and the notification still went out. |
 | PDF text, hashing, routing, Postgres writes, cap, incident row | Run for real in the smoke test (local n8n + local Postgres). |
 | Credentials | Name placeholders only; on import n8n attaches credentials by name and type. |
 
@@ -161,11 +179,16 @@ Changed:
 - L3: `current_date` of the database decides the day; set the server TimeZone deliberately.
 - L4: the Gmail Trigger polls every minute and only sees mail after the workflow is
   published; mail that arrived while it was unpublished is not backfilled.
-- L6: the idempotency key is per email + PDF. The same invoice PDF arriving in two different
-  emails is stored twice (two rows, same invoice number). Seen live on 2026-12-04.
-- L7: re-importing or re-publishing `invoice intake` resets the Gmail Trigger's poll state, so
-  recent matching mail is read again. Stored items are skipped as duplicates (no AI call), but
-  items that ended in review are processed and notified again. Seen live on 2026-12-04.
+- L6: byte-identical PDFs in different emails are now skipped (schema v2). Still stored twice:
+  the same invoice re-rendered as a different PDF (same invoice number, other bytes); two
+  emails with the same PDF processed at the same moment (no unique index on the hash); and a
+  resend of a PDF stored before schema v2 (hash NULL). Seen live on 2026-12-04 before the fix.
+- L7: after re-importing and re-publishing `invoice intake` on 2026-12-04 the Gmail Trigger
+  read again two emails it had processed six minutes earlier; a later re-import did not. The
+  cause is not established. Stored items are skipped as duplicates (no AI call); items that
+  ended in review are processed and notified again.
+- L8: a failed Sheet export is alerted but not retried; a re-run finds the invoice as a
+  duplicate and skips it. Add the missing row by hand (the data is in `invoices`).
 - L5: sub-workflows must be **published** before the orchestrator can call them
   (n8n 2.x: "Workflow is not active and cannot be executed"); publishing needs the
   referenced credentials to exist.
@@ -182,6 +205,23 @@ cd code && node --test                    # unit tests + drift check against the
 
 Editing in the n8n UI and exporting with `scripts/n8n-export.js` also works, but the next
 generator run overwrites those edits; port them into the generator.
+
+## Live run 2: Sheet export, same-PDF dedupe, error path (2026-12-04)
+
+Same instance, eight workflows imported and published, schema v2 applied by hand to the
+existing volume (and checked on a fresh throwaway Postgres: initdb ran 00, 10, 20 in order,
+`schema_version` 2). A spreadsheet with an `Invoices` tab and the header row was created in
+the secondary account and its id set in **Sheet settings** in the local copy only.
+
+- `synthetic_invoice.pdf` in a new email -> `STORED` (row 3, PDF hash saved) -> one row in the
+  Sheet (`INV-1001`, `1200`, `USD`, execution id) -> "Invoice stored" email.
+- The same PDF in another new email -> only check duplicate ran (no extract, ledger unchanged,
+  no new row): skipped as `SAME_PDF_OTHER_EMAIL`.
+- **Sheet settings** pointed at a missing tab, a second synthetic invoice (`INV-2002`, 450 EUR)
+  sent -> `STORED` (row 4) -> export failed ("Sheet with name NoSuchTab not found") -> one
+  `incident_log` row (workflow, node, error class, message only) and one alert email -> the
+  "Invoice stored" email still went out. Tab restored afterwards.
+- Not run live: `CONFLICT`, `OCR_REQUIRED`, the daily cap, n8n UI editing.
 
 ## Live run (2026-12-04)
 

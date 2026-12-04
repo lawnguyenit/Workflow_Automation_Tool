@@ -52,7 +52,17 @@ test('duplicate key rejects bad input', () => {
 });
 
 test('duplicateCheckResult reads query rows', () => {
-  assert.deepEqual(duplicateCheckResult('k', []), { idempotency_key: 'k', is_duplicate: false, existing_invoice_id: null });
-  assert.deepEqual(duplicateCheckResult('k', [{}]), { idempotency_key: 'k', is_duplicate: false, existing_invoice_id: null });
-  assert.deepEqual(duplicateCheckResult('k', [{ id: 7 }]), { idempotency_key: 'k', is_duplicate: true, existing_invoice_id: '7' });
+  const none = { idempotency_key: 'k', is_duplicate: false, existing_invoice_id: null, duplicate_reason: null };
+  assert.deepEqual(duplicateCheckResult('k', []), none);
+  assert.deepEqual(duplicateCheckResult('k', [{}]), none);
+  assert.deepEqual(duplicateCheckResult('k', null), none);
+  // Older query shape without a match column counts as a key match.
+  assert.deepEqual(duplicateCheckResult('k', [{ id: 7 }]), { idempotency_key: 'k', is_duplicate: true, existing_invoice_id: '7', duplicate_reason: 'SAME_EMAIL_AND_PDF' });
+});
+
+test('duplicateCheckResult: same PDF in another email is a duplicate; a key match wins', () => {
+  assert.deepEqual(duplicateCheckResult('k', [{ id: 3, match: 'SAME_PDF_OTHER_EMAIL' }]),
+    { idempotency_key: 'k', is_duplicate: true, existing_invoice_id: '3', duplicate_reason: 'SAME_PDF_OTHER_EMAIL' });
+  assert.deepEqual(duplicateCheckResult('k', [{ id: 3, match: 'SAME_PDF_OTHER_EMAIL' }, { id: 9, match: 'SAME_EMAIL_AND_PDF' }]),
+    { idempotency_key: 'k', is_duplicate: true, existing_invoice_id: '9', duplicate_reason: 'SAME_EMAIL_AND_PDF' });
 });
